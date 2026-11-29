@@ -7,6 +7,7 @@ add_subdirectory(JUCE)
 
 juce_add_plugin(RadioStatic
     COMPANY_NAME "Krystian Shek"
+    BUNDLE_ID "com.KrystianShek.RadioStatic"    # ohne Leerzeichen (macOS)
     IS_SYNTH FALSE
     NEEDS_MIDI_INPUT FALSE
     NEEDS_MIDI_OUTPUT FALSE
