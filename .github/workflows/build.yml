@@ -1,5 +1,7 @@
 name: Build
 
+# Baut bei jedem Push auf master und bei Pull Requests.
+# Ein Tag "v*" (z. B. v1.0.0) legt zusätzlich ein GitHub-Release mit den ZIPs an.
 on:
   push:
     branches: [master]
@@ -10,10 +12,10 @@ on:
 permissions:
   contents: read
 
-# Veraltete Läufe desselben Branches bzw. Pull Requests abbrechen
+# Veraltete Läufe desselben Branches bzw. Pull Requests abbrechen (Tag-Läufe nie)
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
 
 jobs:
   build:
@@ -45,7 +47,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            g++ cmake make pkg-config \
+            g++ cmake make pkg-config zip \
             libasound2-dev \
             libfreetype-dev libfontconfig1-dev \
             libx11-dev libxcomposite-dev libxcursor-dev libxext-dev \
@@ -59,24 +61,110 @@ jobs:
       - name: Bauen
         run: cmake --build build --config Release --parallel 4
 
-      # upload-artifact verwirft Dateirechte, daher werden Linux und macOS als tar gepackt
-      - name: Artefakte packen
-        if: runner.os != 'Windows'
+      # Ein ZIP je Plattform. zip speichert die Dateirechte, -y erhält symbolische Links.
+      - name: ZIP packen
+        shell: bash
         working-directory: build/RadioStatic_artefacts/Release
         run: |
-          tar -czf "$RUNNER_TEMP/RadioStatic-${{ matrix.name }}-VST3.tar.gz" VST3
-          tar -czf "$RUNNER_TEMP/RadioStatic-${{ matrix.name }}-Standalone.tar.gz" Standalone
+          cp ../../../LICENSE .
+          archive="$RUNNER_TEMP/RadioStatic-${{ matrix.name }}.zip"
+          if [ "$RUNNER_OS" = "Windows" ]; then
+            7z a -tzip "$archive" VST3 Standalone LICENSE
+          else
+            zip -r -y -q "$archive" VST3 Standalone LICENSE
+          fi
 
-      - name: VST3 hochladen
+      # archive: false lädt das ZIP unverändert hoch; der Dateiname ist der Artefaktname
+      - name: ZIP hochladen
         uses: actions/upload-artifact@v7
         with:
-          name: RadioStatic-${{ matrix.name }}-VST3
-          path: ${{ runner.os == 'Windows' && 'build/RadioStatic_artefacts/Release/VST3' || format('{0}/RadioStatic-{1}-VST3.tar.gz', runner.temp, matrix.name) }}
+          path: ${{ runner.temp }}/RadioStatic-${{ matrix.name }}.zip
+          archive: false
           if-no-files-found: error
 
-      - name: Standalone hochladen
-        uses: actions/upload-artifact@v7
+  release:
+    name: Release
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-24.04
+
+    permissions:
+      contents: write
+
+    steps:
+      # Vollständige Historie samt Tags für das Changelog
+      - name: Checkout
+        uses: actions/checkout@v7
         with:
-          name: RadioStatic-${{ matrix.name }}-Standalone
-          path: ${{ runner.os == 'Windows' && 'build/RadioStatic_artefacts/Release/Standalone' || format('{0}/RadioStatic-{1}-Standalone.tar.gz', runner.temp, matrix.name) }}
-          if-no-files-found: error
+          fetch-depth: 0
+
+      - name: ZIPs herunterladen
+        uses: actions/download-artifact@v8
+        with:
+          pattern: RadioStatic-*.zip
+          path: ${{ runner.temp }}/dist
+          merge-multiple: true
+          skip-decompress: true
+
+      # Changelog = Commits seit dem vorigen Tag. Vorabversionen (v1.0.0-rc1) zählen
+      # für ein finales Release nicht als voriger Stand.
+      - name: Release-Notizen schreiben
+        run: |
+          exclude=()
+          if [[ "$GITHUB_REF_NAME" != *-* ]]; then
+            exclude=(--exclude '*-*')
+          fi
+          previous=$(git describe --tags --abbrev=0 --match 'v*' "${exclude[@]}" "refs/tags/$GITHUB_REF_NAME^" 2>/dev/null || true)
+
+          {
+            echo "## Changes"
+            echo
+            git log --no-merges --pretty='- %s (%h)' "${previous:+$previous..}refs/tags/$GITHUB_REF_NAME"
+            echo
+            if [ -n "$previous" ]; then
+              echo "**Full changelog:** $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/compare/$previous...$GITHUB_REF_NAME"
+              echo
+            fi
+            cat <<'EOF'
+          ## Installation
+
+          Each ZIP contains the VST3 plugin (`VST3/`) and the standalone application (`Standalone/`).
+          Copy `RadioStatic.vst3` into your VST3 folder and have your DAW rescan for plugins:
+
+          | System | VST3 folder |
+          |---|---|
+          | Windows | `C:\Program Files\Common Files\VST3` |
+          | macOS | `/Library/Audio/Plug-Ins/VST3` |
+          | Linux | `~/.vst3` |
+
+          The macOS build is a universal binary (Apple Silicon and Intel). It is neither signed
+          nor notarized. If macOS blocks it, remove the quarantine flag inside the unpacked folder:
+
+          ```bash
+          xattr -dr com.apple.quarantine VST3 Standalone
+          ```
+          EOF
+          } > "$RUNNER_TEMP/notes.md"
+
+          cat "$RUNNER_TEMP/notes.md"
+
+      - name: Release anlegen
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          cd "$RUNNER_TEMP/dist"
+          for platform in Linux macOS Windows; do
+            mv "RadioStatic-$platform.zip" "RadioStatic-$GITHUB_REF_NAME-$platform.zip"
+          done
+
+          flags=()
+          if [[ "$GITHUB_REF_NAME" == *-* ]]; then
+            flags=(--prerelease)
+          fi
+
+          gh release create "$GITHUB_REF_NAME" RadioStatic-*.zip \
+            --verify-tag \
+            --title "RadioStatic $GITHUB_REF_NAME" \
+            --notes-file "$RUNNER_TEMP/notes.md" \
+            "${flags[@]}"
